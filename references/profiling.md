@@ -1,0 +1,48 @@
+# Profiling and compilation
+
+## Locate the bottleneck
+
+Use a separate worker for traces. Warm it as for timing, then capture a full representative request with CPU and CUDA activities in `torch.profiler` or Nsight Systems. Export a timeline. Label conditioning, scheduler, denoiser and decode outside compiled functions. Enable shapes, stacks or allocation history in focused follow-ups if needed. Keep debug output outside the temporary compiler cache. Avoid distributing prompts, paths or generated code containing private inputs.
+
+Rank operations by total device time across all invocations and check the call count. Use the timeline to follow a CPU call through its launch to the GPU kernel. For overlapping streams, measure the union of busy intervals to estimate idle time. Adding every kernel duration can overstate the time a change could save. Compare the same interval before and after a change and confirm the result with profiling disabled.
+
+For Inductor diagnostics set `TORCH_LOGS="graph_breaks,recompiles,output_code"` before starting the worker and capture stderr. Use `guards`, `dynamic` or `cudagraphs` individually when relevant and supported. Preserve the generated file before the cache context exits. Compare eager and compiled traces at the same shapes. If a trace covers a few steps, isolate repeated regions and label any extrapolation. Exclude one-time work from that multiplier.
+
+| Observation | Follow the evidence |
+| --- | --- |
+| CPU waits on a stream | Locate the triggering API, its call site and preceding GPU work. Check device-to-host copies, `.item()`, `.tolist()`, Python branches on tensors, nonzero and scheduler indexing. Separate unavoidable final materialization and timer synchronization from loop stalls. |
+| Empty GPU intervals | Check all streams. Line up gaps with CPU dispatch, compilation, input preparation, allocator activity and dependency waits. A long host wait can overlap useful GPU work. Verify the gap disappears after the change. |
+| Many short launches | Inspect graph breaks, repeated casts, concatenations, layout copies and pointwise chains. Compare a larger compiled region or CUDA graph replay. Count launches and measure the affected region again. |
+| Attention dominates | Verify the actual kernel, mask semantics, padding, head dimensions, causal behavior, dtype and device support. Compare native SDPA with compatible alternatives on both short and long inputs. Check that only the intended components changed. |
+| Decoder dominates | Separate VAE or codec compute from output transfers. Time the decoder, submodules and layout conversions. State precisely which methods were compiled. Compare peak memory and check seams. |
+| Unexpected memory peak | Inspect live allocations and lifetimes through conditioning, guidance, denoising and decode. Check retained outputs, duplicate weights, graph pools and temporary copies. Count the cost of any rematerialization or transfers. |
+
+A synchronization count alone cannot establish that a scheduler edit helps. Show the call site, change in exposed idle time and paired full-request latency. Verify timestep order, dtype, noise scaling and callbacks. A nonblocking copy only helps if useful work can overlap it and the consumer reads the result safely.
+
+## Resolve compilation failures first
+
+1. Use the strict check in the measurement guide from call one. A **graph break** ends a captured region. **Recompilation** happens when an existing graph's guards fail. Several distinct modules can each compile for the first time. Use guard logs to distinguish them. A clean timed loop can hide a recompile between positive and negative passes of the first request.
+2. Reproduce with the smallest real input pair. Compare sizes, strides, scalar timestep types, mask presence, optional inputs, Python state and module identity. Use `fullgraph=True` on the intended region to expose breaks. Inspect the specific failing guard before changing the model.
+3. Test fixed shapes against automatic or dynamic specialization. Check accidental equality constraints on independently varying dimensions. Consider local compiler settings before editing forward logic. Avoid blanket guard suppression and global private flags. Record version-specific workarounds and test their removal.
+4. Rerun strict checks and measure. If a failing baseline needs a permissive run to quantify the cost, isolate and label it with its guard logs. A fix may save only cold time. Keep a source change for a measured benefit or an explicit compile compatibility requirement. Add a regression test covering the triggering pair.
+
+## Compare compiled configurations
+
+- Start with default Inductor settings. Compare regional compilation via `compile_repeated_blocks` where the model declares repeated blocks and whole-module compilation via `module.compile` or `torch.compile`. Check that the callable the pipeline invokes actually runs the compiled region. Calling `vae.decode` can bypass a compiled `vae.forward`.
+- For host launch overhead try `reduce-overhead`. For expensive matrix operations compare `max-autotune` and its no-CUDA-graphs variant when available. Inspect graph skips, mutation, output reuse, first-call cost and memory. Use a named mode or explicit options supported by this build. Do not assume a winning setting transfers across devices, shapes or PyTorch versions.
+- Inspect the generated wrapper for external GEMMs, fused pointwise and reduction kernels, input strides, inserted copies and intermediate writes. Map each candidate to profiler times and call counts. Check which passes Inductor already fused. If a region takes fraction f of nonoverlapping critical-path time, even eliminating it entirely caps speedup at 1 / (1 − f) with other costs unchanged.
+
+## Validate layout changes
+
+Replay real activations with the original strides. Compare computation on the complete sequence, a sliced view and an explicit contiguous copy including the copy cost. Inspect bias fusion and accumulation precision. Test the compiled call site as well as eager dispatch.
+
+In an Ideogram 4.6 B200 replay with batch two, projecting only image tokens left a gap between samples. The biased linear layer changed from `addmm` to `bmm` plus bias. The full projection took 0.213 ms, the view 1.021 ms and the contiguous slice 0.276 ms. The copy restored `addmm` and exact agreement, but the full projection remained fastest. Batch one alone would have missed the layout issue. Check the installed implementation before applying any analogous edit.
+
+## Custom denoiser kernels
+
+Only proceed if the best compiled control still spends meaningful time on identifiable denoiser work. Estimate milliseconds saved per request, including copies, packing and integration. Try an existing supported implementation first.
+
+1. Follow [Hugging Face Kernels](https://huggingface.co/docs/kernels/) conventions. Use the Nix builder exclusively for new kernel packages in this workflow. Pin the builder and dependencies in `flake.nix` and `flake.lock`, define variants in `build.toml` and include operator sources and tests. Build from a clean source snapshot. For a flake exposing the default package use `nix build --no-update-lock-file .#default`. Record the exact source and output. Separate package build time and device JIT time.
+2. Load the built package through the intended Kernels API. Verify the resolved path, registered namespace, device variant and profiler kernel names. Test shape and dtype inference, fake tensor support, mutation and alias contracts, strides, tails and low-precision rounding. Run eager and compiled comparisons with real activations and relevant masks.
+3. Benchmark the operator, enclosing block and complete request against the same compiled control. Reinspect generated code around opaque calls for lost fusion and extra copies. In one B200 test a fused SwiGLU projection improved its isolated median from 797 to 738 µs yet slowed complete requests by 4–8%. Keep the compiled implementation in such cases.
+4. If publishing is requested, confirm the destination, review the package contents and test the pinned Hub revision in a clean worker without local overrides. Use `trust_remote_code=True` only for explicitly trusted code. Verify the loaded artifact and repeat the quality and timing checks.

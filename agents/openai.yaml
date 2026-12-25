@@ -1,0 +1,4 @@
+interface:
+  display_name: "Optimize Diffusers Inference"
+  short_description: "Profile and speed up Diffusers media pipelines"
+  default_prompt: "Use $optimize-diffusers to profile this Diffusers pipeline, benchmark one change at a time, and verify output quality."
