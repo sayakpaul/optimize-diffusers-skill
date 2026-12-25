@@ -36,7 +36,7 @@ A synchronization count alone cannot establish that a scheduler edit helps. Show
 
 Replay real activations with the original strides. Compare computation on the complete sequence, a sliced view and an explicit contiguous copy including the copy cost. Inspect bias fusion and accumulation precision. Test the compiled call site as well as eager dispatch.
 
-In an Ideogram 4.6 B200 replay with batch two, projecting only image tokens left a gap between samples. The biased linear layer changed from `addmm` to `bmm` plus bias. The full projection took 0.213 ms, the view 1.021 ms and the contiguous slice 0.276 ms. The copy restored `addmm` and exact agreement, but the full projection remained fastest. Batch one alone would have missed the layout issue. Check the installed implementation before applying any analogous edit.
+In an [Ideogram 4.6 B200 replay](https://github.com/sayakpaul/ideogram46-b200#other-optimizations) with batch two, projecting only image tokens left a gap between samples. The biased linear layer changed from `addmm` to `bmm` plus bias. The full projection took 0.213 ms, the view 1.021 ms and the contiguous slice 0.276 ms. The copy restored `addmm` and exact agreement, but the full projection remained fastest. Batch one alone would have missed the layout issue. Check the installed implementation before applying any analogous edit.
 
 ## Custom denoiser kernels
 
