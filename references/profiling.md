@@ -38,6 +38,21 @@ Replay real activations with the original strides. Compare computation on the co
 
 In an [Ideogram 4.6 B200 replay](https://github.com/sayakpaul/ideogram46-b200#other-optimizations) with batch two, projecting only image tokens left a gap between samples. The biased linear layer changed from `addmm` to `bmm` plus bias. The full projection took 0.213 ms, the view 1.021 ms and the contiguous slice 0.276 ms. The copy restored `addmm` and exact agreement, but the full projection remained fastest. Batch one alone would have missed the layout issue. Check the installed implementation before applying any analogous edit.
 
+## Probe attention boundaries
+
+When a small length change alters attention time, hold K and V fixed and vary only the query rows. With unmasked, noncausal SDPA, adding independent queries preserves the mathematical result for the shared rows. Changing K/V length changes the softmax.
+
+From the skill root, run [probe_sdpa.py](../scripts/probe_sdpa.py) in a separate worker with CUDA or ROCm PyTorch. This synthetic example tests an image sequence plus text near a multiple of 128.
+
+```bash
+python scripts/probe_sdpa.py --heads 18 --dim 256 --kv 4137 --queries 4137 4223 4224 --split-at 4096 --profile
+```
+
+- The probe uses transposed BF16 inputs by default. It rotates trials across lengths and the original layout, contiguous K/V and contiguous Q/K/V. Event samples in milliseconds include any copies. Compare layouts at the **same length**. Inspect `vs_original` for changes from packing and `vs_shortest_prefix` for changes on the common queries.
+- Optional `--split-at` tests two sequential calls on disjoint query slices. Both see all K/V. The timer includes concatenating their outputs. Use a split inside the shortest query. Splitting can change dispatch and rounding, and extra launches or the join can cost more than they save.
+- For real inputs, call `probe(q, k, v, [n - 1, n])` from `scripts.probe_sdpa` with the actual `[batch, heads, sequence, head_dim]` views and `n = q.size(2)`. Only replay eager, unmasked, noncausal SDPA with equal head counts, default scale and zero dropout. Keep captured tensors local.
+- `--profile` records ATen dispatch in separate calls after timing. A generic SDPA event alone cannot identify the device kernel. Confirm the kernel in a GPU trace. Check whether the installed model already packs tensors. Retime the block and full request with the real masks, padding, copies and output checks before recommending a change.
+
 ## Custom denoiser kernels
 
 Only proceed if the best compiled control still spends meaningful time on identifiable denoiser work. Estimate milliseconds saved per request, including copies, packing and integration. Try an existing supported implementation first.
