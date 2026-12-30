@@ -7,6 +7,11 @@ import statistics
 import torch
 from torch.nn.functional import scaled_dot_product_attention as sdpa
 
+if __package__:
+    from ._probe import aten_ops, error, time_cases as time_gpu_cases
+else:
+    from _probe import aten_ops, error, time_cases as time_gpu_cases
+
 LAYOUTS = ("original", "pack_kv", "pack_qkv")
 
 
@@ -24,47 +29,18 @@ def attention(q, k, v, layout, split_at=None):
     return sdpa(q, k, v, dropout_p=0.0, is_causal=False)
 
 
-def error(actual, reference):
-    delta = (actual.float() - reference.float()).abs()
-    if not torch.isfinite(delta).all():
-        raise ValueError("Non-finite SDPA output or difference")
-    return dict(changed=delta.count_nonzero().item(), max_abs=delta.max().item(), mean_abs=delta.mean().item())
-
-
 def dispatch(*args):
-    # A separate CPU trace identifies ATen operators without requiring GPU tracing privileges.
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
-        attention(*args)
-        torch.cuda.synchronize()
-    return sorted({e.key for e in trace.key_averages() if e.key.startswith("aten::") and "attention" in e.key})
+    return [op for op in aten_ops(lambda: attention(*args)) if "attention" in op]
 
 
 def time_cases(q, k, v, cases, warmups, runs, split_at):
-    events = {}
-    for case in cases:
-        pairs = []
-        for _ in range(runs):
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            # Initialize lazy event handles before the measurement.
-            start.record()
-            end.record()
-            pairs.append((start, end))
-        events[case] = pairs
-    torch.cuda.synchronize()
-    for i in range(-warmups, runs):
-        # Rotate the order to avoid always placing the same case first.
-        offset = i % len(cases)
-        for n, layout in cases[offset:] + cases[:offset]:
-            query = q[:, :, :n]
-            if i < 0:
-                attention(query, k, v, layout, split_at)
-                continue
-            start, end = events[n, layout][i]
-            start.record()
-            attention(query, k, v, layout, split_at)
-            end.record()
-    torch.cuda.synchronize()
-    return events
+    queries = {n: q[:, :, :n] for n, _ in cases}
+
+    def run(case):
+        n, layout = case
+        return attention(queries[n], k, v, layout, split_at)
+
+    return time_gpu_cases(cases, run, warmups, runs)
 
 
 @torch.inference_mode()

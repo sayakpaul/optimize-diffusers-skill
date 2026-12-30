@@ -38,6 +38,43 @@ Replay real activations with the original strides. Compare computation on the co
 
 In an [Ideogram 4.6 B200 replay](https://github.com/sayakpaul/ideogram46-b200#other-optimizations) with batch two, projecting only image tokens left a gap between samples. The biased linear layer changed from `addmm` to `bmm` plus bias. The full projection took 0.213 ms, the view 1.021 ms and the contiguous slice 0.276 ms. The copy restored `addmm` and exact agreement, but the full projection remained fastest. Batch one alone would have missed the layout issue. Check the installed implementation before applying any analogous edit.
 
+## Probe linear row strides
+
+A contiguous matrix can still be slow. Try changing the distance between consecutive rows while keeping every product the same. From the skill root, run [probe_linear.py](../scripts/probe_linear.py) with CUDA or ROCm PyTorch. This synthetic example uses BF16.
+
+```bash
+python scripts/probe_linear.py --rows 4137 --in-features 12288 --out-features 4608 --gaps 0 64 --profile
+```
+
+For a real projection, import `probe` from `scripts.probe_linear` and call `probe(x, weight, bias, gaps=[0, 64])` on the original eager views. Use `x[..., rows, in_features]`, `weight[out_features, in_features]` and an optional bias vector. Keep the sweep small. Each extra layout holds another copy of that tensor.
+
+- Read the first row as the baseline. A `null` gap preserves the original view, `0` packs a noncontiguous view and `64` leaves 64 unused elements after each row. The probe skips redundant packing for contiguous tensors and varies inputs and weights independently. Check the actual strides, especially with batched slices.
+- Compare `prepared` with `with_input_copy`, which repacks the changing input on every call. Both use prepared weights. Check `copies` for separate conversion costs. Count weight preparation each time weights change. If the preceding operation can write the desired layout directly, time both operations together.
+- Check `vs_original` for each path. The probe recomputes outputs after timing and retains mismatches. Inspect `prepared_aten_ops` with `--profile` for implicit copies. Repeat surprising results in a fresh process with `--reverse` to reverse the initial order before rotation.
+
+On a Radeon 8060S with PyTorch 2.9.1 and ROCm 7.2, a captured Ideogram 4.6 down projection at this shape took 26.60 ms. A gap of 64 on both matrices gave 12.38 ms prepared and 13.65 ms with the input copy, with zero changed output values (medians of ten trials after five warmups). On a small biased FP16 projection the input copy erased the gain. Retime the block and full request before adopting a layout.
+
+### When exact agreement matters
+
+Try this sliced batch from the skill root. Packing the input switched the same Radeon from `bmm` plus bias to `addmm`. Even including the copy, it was faster, but 13,524 of 49,344 outputs changed. Compare the first row with `input_gap=0, weight_gap=null`. Dispatch and differences depend on the stack.
+
+```python
+import torch
+from scripts.probe_linear import probe
+
+g = torch.Generator(device="cuda").manual_seed(10)
+opts = dict(device="cuda", dtype=torch.bfloat16, generator=g)
+weight = torch.randn(96, 128, **opts)
+x = torch.randn(2, 264, 128, **opts)[:, :257]
+bias = torch.randn(96, **opts)
+report = probe(x, weight, bias, gaps=[0, 64], profile=True)
+for row in report["rows"]:
+    trial = row.get("with_input_copy", row["prepared"])
+    print(row["input_gap"], row["weight_gap"], trial["median_ms"], trial["vs_original"])
+```
+
+If a faster kernel changes values, replay the first differing operation. Check intermediate casts, the order of additions and how the kernel handles the last partial tile. Even FP32 accumulators can round differently. To investigate addition order, try a dot product of ones with two adjacent terms replaced by `+1e20` and `-1e20` in FP32. Move the pair along the reduction dimension and compare output columns with the reference. Small terms added before cancellation can disappear. Treat patterns as clues, then verify on real activations and the full output suite.
+
 ## Probe attention boundaries
 
 When a small length change alters attention time, hold K and V fixed and vary only the query rows. With unmasked, noncausal SDPA, adding independent queries preserves the mathematical result for the shared rows. Changing K/V length changes the softmax.
