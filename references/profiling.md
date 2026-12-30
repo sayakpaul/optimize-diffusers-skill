@@ -52,7 +52,14 @@ For a real projection, import `probe` from `scripts.probe_linear` and call `prob
 - Compare `prepared` with `with_input_copy`, which repacks the changing input on every call. Both use prepared weights. Check `copies` for separate conversion costs. Count weight preparation each time weights change. If the preceding operation can write the desired layout directly, time both operations together.
 - Check `vs_original` for each path. The probe recomputes outputs after timing and retains mismatches. Inspect `prepared_aten_ops` with `--profile` for implicit copies. Repeat surprising results in a fresh process with `--reverse` to reverse the initial order before rotation.
 
-On a Radeon 8060S with PyTorch 2.9.1 and ROCm 7.2, a captured Ideogram 4.6 down projection at this shape took 26.60 ms. A gap of 64 on both matrices gave 12.38 ms prepared and 13.65 ms with the input copy, with zero changed output values (medians of ten trials after five warmups). On a small biased FP16 projection the input copy erased the gain. Retime the block and full request before adopting a layout.
+The same change had opposite effects on two ROCm systems. These are eager BF16 down projections at the shape above, with 64 extra elements between rows of both matrices. Each layout matched its local reference on the captured inputs.
+
+| GPU and PyTorch | Original | Prepared | Including input copy |
+|---|---:|---:|---:|
+| Radeon 8060S, 2.9.1 | 26.60 ms | 12.38 ms | 13.65 ms |
+| Instinct MI300X, 2.12.1 | 0.848 ms | 0.811 ms | 0.881 ms |
+
+Both used ROCm 7.2 builds, five warmups and ten measurements per path. The Radeon row is one capture. The Instinct row summarizes three process medians over two blocks. Compare within a row. On the Instinct even the prepared path lost to a tuned packed control (0.686 ms). Retime the surrounding block and full request.
 
 ### When exact agreement matters
 
@@ -73,7 +80,22 @@ for row in report["rows"]:
     print(row["input_gap"], row["weight_gap"], trial["median_ms"], trial["vs_original"])
 ```
 
-If a faster kernel changes values, replay the first differing operation. Check intermediate casts, the order of additions and how the kernel handles the last partial tile. Even FP32 accumulators can round differently. To investigate addition order, try a dot product of ones with two adjacent terms replaced by `+1e20` and `-1e20` in FP32. Move the pair along the reduction dimension and compare output columns with the reference. Small terms added before cancellation can disappear. Treat patterns as clues, then verify on real activations and the full output suite.
+## Probe accumulation order
+
+If a replacement matmul changes values, check casts, precision settings and handling of the last tile first. For an FP32 batched matmul, [probe_accumulation.py](../scripts/probe_accumulation.py) tests one hypothesis. Could the kernel start the sum at a different term for each group of output columns?
+
+```bash
+python scripts/probe_accumulation.py --batch 18 --m 4137 --k 256 --n 4137 \
+  --transpose-rhs --offsets 0 64 128 192
+```
+
+Match the original shape and right operand layout. The example uses about 1.15 GiB just for the output. Omit the size flags for a small smoke test. The script uses CUDA or ROCm if available and otherwise runs on CPU. It checks an all-ones product, then replaces two adjacent terms with opposite powers of two. Their sum is zero, but small additions can disappear next to either large term. Moving this pair tests the same candidate order more than once.
+
+- Read `first_row_groups` as column intervals with an exclusive stop. Each value corresponds to one offset. Inspect `entries_different_from_first_row` before generalizing to other rows or batches.
+- On a Radeon 8060S, offset zero gave 254, 62, 126 and 190 for successive groups of 32 columns. All four offsets were consistent with serial sums starting at 0, 64, 128 and 192 and wrapping once. Multiple orders can give the same answer.
+- An empty `possible_serial_starts` rules out this simple model for that group. For example, try `--batch 18 --m 4137 --k 4137 --n 256 --offsets 0 64 128 192 4096` with a contiguous right operand. Several groups had no fit on that Radeon. A parallel reduction or separate tail can behave differently.
+
+This is a synthetic numerical diagnostic. Verify any proposed implementation on real activations and the final output suite. Measure performance separately.
 
 ## Probe attention boundaries
 
@@ -89,6 +111,12 @@ python scripts/probe_sdpa.py --heads 18 --dim 256 --kv 4137 --queries 4137 4223 
 - Optional `--split-at` tests two sequential calls on disjoint query slices. Both see all K/V. The timer includes concatenating their outputs. Use a split inside the shortest query. Splitting can change dispatch and rounding, and extra launches or the join can cost more than they save.
 - For real inputs, call `probe(q, k, v, [n - 1, n])` from `scripts.probe_sdpa` with the actual `[batch, heads, sequence, head_dim]` views and `n = q.size(2)`. Only replay eager, unmasked, noncausal SDPA with equal head counts, default scale and zero dropout. Keep captured tensors local.
 - `--profile` records ATen dispatch in separate calls after timing. A generic SDPA event alone cannot identify the device kernel. Confirm the kernel in a GPU trace. Check whether the installed model already packs tensors. Retime the block and full request with the real masks, padding, copies and output checks before recommending a change.
+
+## Separate decoder work from image conversion
+
+Time the decoder on the same latent, then time the path from its output to the requested image type, including the device transfer. If a layout edit saves little, inspect the strides after each upsampling block. A convolution may already have restored the original layout. Profile normalization and activation separately before changing more convolutions.
+
+For 8-bit RGB output, compare rounding on the device before transfer with the original CPU conversion. Preserve normalization, clipping and rounding, and compare decoded bytes. Keep floating-point outputs on their original path. Include image construction in both full-request timings.
 
 ## Custom denoiser kernels
 

@@ -26,7 +26,7 @@ Read [Measurement](references/measurement.md) before running benchmarks. Use [Wo
 
 ## Iterate on measured costs
 
-Read [Profiling and compilation](references/profiling.md) for the corresponding experiment. Keep an unchanged eager control and a strong compiled control. For abrupt SDPA latency changes, [probe attention boundaries](references/profiling.md#probe-attention-boundaries). For expensive linear layers, [probe row strides and copy costs](references/profiling.md#probe-linear-row-strides).
+Read [Profiling and compilation](references/profiling.md) for the corresponding experiment. Keep an unchanged eager control and a strong compiled control. For abrupt SDPA latency changes, [probe attention boundaries](references/profiling.md#probe-attention-boundaries). For expensive linear layers, [probe row strides and copy costs](references/profiling.md#probe-linear-row-strides). If a replacement FP32 batched matmul changes values, [probe accumulation order](references/profiling.md#probe-accumulation-order).
 
 1. Compare compilation of the repeated denoiser blocks, where supported, with compilation of the denoiser itself. Test settings that address the observed bottleneck. Record the exact compiled modules, flags, attention backend and decoder changes.
 2. Profile the warmed pipeline on CPU and GPU. Connect an expensive region to source and generated Inductor code. Estimate the most time the proposed change can save per request. Start with the largest credible opportunity.
