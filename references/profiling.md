@@ -38,6 +38,86 @@ Replay real activations with the original strides. Compare computation on the co
 
 In an [Ideogram 4.6 B200 replay](https://github.com/sayakpaul/ideogram46-b200#other-optimizations) with batch two, projecting only image tokens left a gap between samples. The biased linear layer changed from `addmm` to `bmm` plus bias. The full projection took 0.213 ms, the view 1.021 ms and the contiguous slice 0.276 ms. The copy restored `addmm` and exact agreement, but the full projection remained fastest. Batch one alone would have missed the layout issue. Check the installed implementation before applying any analogous edit.
 
+## Probe linear row strides
+
+A contiguous matrix can still be slow. Try changing the distance between consecutive rows while keeping every product the same. From the skill root, run [probe_linear.py](../scripts/probe_linear.py) with CUDA or ROCm PyTorch. This synthetic example uses BF16.
+
+```bash
+python scripts/probe_linear.py --rows 4137 --in-features 12288 --out-features 4608 --gaps 0 64 --profile
+```
+
+For a real projection, import `probe` from `scripts.probe_linear` and call `probe(x, weight, bias, gaps=[0, 64])` on the original eager views. Use `x[..., rows, in_features]`, `weight[out_features, in_features]` and an optional bias vector. Keep the sweep small. Each extra layout holds another copy of that tensor.
+
+- Read the first row as the baseline. A `null` gap preserves the original view, `0` packs a noncontiguous view and `64` leaves 64 unused elements after each row. The probe skips redundant packing for contiguous tensors and varies inputs and weights independently. Check the actual strides, especially with batched slices.
+- Compare `prepared` with `with_input_copy`, which repacks the changing input on every call. Both use prepared weights. Check `copies` for separate conversion costs. Count weight preparation each time weights change. If the preceding operation can write the desired layout directly, time both operations together.
+- Check `vs_original` for each path. The probe recomputes outputs after timing and retains mismatches. Inspect `prepared_aten_ops` with `--profile` for implicit copies. Repeat surprising results in a fresh process with `--reverse` to reverse the initial order before rotation.
+
+The same change had opposite effects on two ROCm systems. These are eager BF16 down projections at the shape above, with 64 extra elements between rows of both matrices. Each layout matched its local reference on the captured inputs.
+
+| GPU and PyTorch | Original | Prepared | Including input copy |
+|---|---:|---:|---:|
+| Radeon 8060S, 2.9.1 | 26.60 ms | 12.38 ms | 13.65 ms |
+| Instinct MI300X, 2.12.1 | 0.848 ms | 0.811 ms | 0.881 ms |
+
+Both used ROCm 7.2 builds, five warmups and ten measurements per path. The Radeon row is one capture. The Instinct row summarizes three process medians over two blocks. Compare within a row. On the Instinct even the prepared path lost to a tuned packed control (0.686 ms). Retime the surrounding block and full request.
+
+### When exact agreement matters
+
+Try this sliced batch from the skill root. Packing the input switched the same Radeon from `bmm` plus bias to `addmm`. Even including the copy, it was faster, but 13,524 of 49,344 outputs changed. Compare the first row with `input_gap=0, weight_gap=null`. Dispatch and differences depend on the stack.
+
+```python
+import torch
+from scripts.probe_linear import probe
+
+g = torch.Generator(device="cuda").manual_seed(10)
+opts = dict(device="cuda", dtype=torch.bfloat16, generator=g)
+weight = torch.randn(96, 128, **opts)
+x = torch.randn(2, 264, 128, **opts)[:, :257]
+bias = torch.randn(96, **opts)
+report = probe(x, weight, bias, gaps=[0, 64], profile=True)
+for row in report["rows"]:
+    trial = row.get("with_input_copy", row["prepared"])
+    print(row["input_gap"], row["weight_gap"], trial["median_ms"], trial["vs_original"])
+```
+
+## Probe accumulation order
+
+If a replacement matmul changes values, check casts, precision settings and handling of the last tile first. For an FP32 batched matmul, [probe_accumulation.py](../scripts/probe_accumulation.py) tests one hypothesis. Could the kernel start the sum at a different term for each group of output columns?
+
+```bash
+python scripts/probe_accumulation.py --batch 18 --m 4137 --k 256 --n 4137 \
+  --transpose-rhs --offsets 0 64 128 192
+```
+
+Match the original shape and right operand layout. The example uses about 1.15 GiB just for the output. Omit the size flags for a small smoke test. The script uses CUDA or ROCm if available and otherwise runs on CPU. It checks an all-ones product, then replaces two adjacent terms with opposite powers of two. Their sum is zero, but small additions can disappear next to either large term. Moving this pair tests the same candidate order more than once.
+
+- Read `first_row_groups` as column intervals with an exclusive stop. Each value corresponds to one offset. Inspect `entries_different_from_first_row` before generalizing to other rows or batches.
+- On a Radeon 8060S, offset zero gave 254, 62, 126 and 190 for successive groups of 32 columns. All four offsets were consistent with serial sums starting at 0, 64, 128 and 192 and wrapping once. Multiple orders can give the same answer.
+- An empty `possible_serial_starts` rules out this simple model for that group. For example, try `--batch 18 --m 4137 --k 4137 --n 256 --offsets 0 64 128 192 4096` with a contiguous right operand. Several groups had no fit on that Radeon. A parallel reduction or separate tail can behave differently.
+
+This is a synthetic numerical diagnostic. Verify any proposed implementation on real activations and the final output suite. Measure performance separately.
+
+## Probe attention boundaries
+
+When a small length change alters attention time, hold K and V fixed and vary only the query rows. With unmasked, noncausal SDPA, adding independent queries preserves the mathematical result for the shared rows. Changing K/V length changes the softmax.
+
+From the skill root, run [probe_sdpa.py](../scripts/probe_sdpa.py) in a separate worker with CUDA or ROCm PyTorch. This synthetic example tests an image sequence plus text near a multiple of 128.
+
+```bash
+python scripts/probe_sdpa.py --heads 18 --dim 256 --kv 4137 --queries 4137 4223 4224 --split-at 4096 --profile
+```
+
+- The probe uses transposed BF16 inputs by default. It rotates trials across lengths and the original layout, contiguous K/V and contiguous Q/K/V. Event samples in milliseconds include any copies. Compare layouts at the **same length**. Inspect `vs_original` for changes from packing and `vs_shortest_prefix` for changes on the common queries.
+- Optional `--split-at` tests two sequential calls on disjoint query slices. Both see all K/V. The timer includes concatenating their outputs. Use a split inside the shortest query. Splitting can change dispatch and rounding, and extra launches or the join can cost more than they save.
+- For real inputs, call `probe(q, k, v, [n - 1, n])` from `scripts.probe_sdpa` with the actual `[batch, heads, sequence, head_dim]` views and `n = q.size(2)`. Only replay eager, unmasked, noncausal SDPA with equal head counts, default scale and zero dropout. Keep captured tensors local.
+- `--profile` records ATen dispatch in separate calls after timing. A generic SDPA event alone cannot identify the device kernel. Confirm the kernel in a GPU trace. Check whether the installed model already packs tensors. Retime the block and full request with the real masks, padding, copies and output checks before recommending a change.
+
+## Separate decoder work from image conversion
+
+Time the decoder on the same latent, then time the path from its output to the requested image type, including the device transfer. If a layout edit saves little, inspect the strides after each upsampling block. A convolution may already have restored the original layout. Profile normalization and activation separately before changing more convolutions.
+
+For 8-bit RGB output, compare rounding on the device before transfer with the original CPU conversion. Preserve normalization, clipping and rounding, and compare decoded bytes. Keep floating-point outputs on their original path. Include image construction in both full-request timings.
+
 ## Custom denoiser kernels
 
 Only proceed if the best compiled control still spends meaningful time on identifiable denoiser work. Estimate milliseconds saved per request, including copies, packing and integration. Try an existing supported implementation first.
